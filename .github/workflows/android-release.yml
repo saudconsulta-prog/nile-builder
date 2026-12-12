@@ -3,8 +3,7 @@ name: Release Nile Player (Android)
 # Builds + signs the Android APK from the private source and publishes it to the blog
 # (auto-deploys to Cloudflare Pages). Owner-run only. Secrets needed:
 #   BUILD_TOKEN                      fine-grained token: nile-player (Contents: read) + ahmed-awad-site (Contents: read & write)
-#   NILE_ANDROID_KEYSTORE_BASE64     base64 of the release keystore (.jks)
-#   NILE_ANDROID_KEYSTORE_PASSWORD   the keystore/key password
+#   NILE_ANDROID_KEY                 line 1: keystore password, line 2: base64 of the release keystore (.jks)
 on:
   workflow_dispatch:
     inputs:
@@ -50,18 +49,20 @@ jobs:
 
       - name: Decode keystore
         env:
-          KS: ${{ secrets.NILE_ANDROID_KEYSTORE_BASE64 }}
+          KEY: ${{ secrets.NILE_ANDROID_KEY }}
         run: |
-          [ -n "$KS" ] || { echo "NILE_ANDROID_KEYSTORE_BASE64 secret is missing"; exit 1; }
-          echo "$KS" | base64 -d > "$RUNNER_TEMP/nile-release.jks"
+          [ -n "$KEY" ] || { echo "NILE_ANDROID_KEY secret is missing"; exit 1; }
+          PW=$(printf '%s\n' "$KEY" | head -n1 | tr -d '\r')
+          echo "::add-mask::$PW"
+          printf '%s\n' "$KEY" | tail -n +2 | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/nile-release.jks"
+          echo "NILE_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+          echo "NILE_KEY_PASSWORD=$PW" >> "$GITHUB_ENV"
 
       - name: Build signed APK
         working-directory: android
         env:
           NILE_KEYSTORE_FILE: ${{ runner.temp }}/nile-release.jks
-          NILE_KEYSTORE_PASSWORD: ${{ secrets.NILE_ANDROID_KEYSTORE_PASSWORD }}
           NILE_KEY_ALIAS: nile
-          NILE_KEY_PASSWORD: ${{ secrets.NILE_ANDROID_KEYSTORE_PASSWORD }}
           VERSION: ${{ inputs.version }}
         run: ./gradlew :app:assembleRelease -PnileVersionName="$VERSION" -PnileVersionCode=${{ steps.vc.outputs.code }} --no-daemon --quiet
 
