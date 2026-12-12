@@ -92,3 +92,8 @@ jobs:
         env:
           BLOG_PUSH_TOKEN: ${{ secrets.BUILD_TOKEN }}
         run: bash ci/publish-android-to-blog.sh "${{ inputs.version }}"
+
+  publish:
+    needs: build
+    uses: ./.github/workflows/deploy-blog.yml
+    secrets: inherit

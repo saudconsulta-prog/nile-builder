@@ -1,0 +1,84 @@
+name: Publish blog (Cloudflare Pages)
+
+# Builds the blog (ahmed-awad-site) from site.json and deploys it to Cloudflare Pages.
+# Runs after each release here, by hand, and every 2 hours (deploys only if the blog changed since the last deploy).
+# Secrets: BUILD_TOKEN (reads ahmed-awad-site) and CLOUDFLARE_API_TOKEN (Cloudflare Pages: Edit).
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Deploy even if nothing changed'
+        type: boolean
+        default: true
+  workflow_call:
+  schedule:
+    - cron: '17 */2 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-blog
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository_owner == 'saudconsulta-prog'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CLOUDFLARE_ACCOUNT_ID: 5d486de7a33b6ff576e7f775943f761b
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: saudconsulta-prog/ahmed-awad-site
+          ref: main
+          token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
+
+      - name: Anything new since the last deploy?
+        id: chk
+        env:
+          FORCE: ${{ github.event_name != 'schedule' }}
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "CLOUDFLARE_API_TOKEN secret is missing"; exit 1; }
+          HEAD=$(git rev-parse HEAD)
+          LAST=$(curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/ahmed-awad/deployments?env=production&per_page=1" \
+            | jq -r '.result[0].deployment_trigger.metadata.commit_hash // ""')
+          echo "head=$HEAD last=$LAST"
+          if [ "$FORCE" = "true" ] || [ "$HEAD" != "$LAST" ]; then echo "go=1" >> "$GITHUB_OUTPUT"; else echo "Up to date."; fi
+          echo "sha=$HEAD" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.chk.outputs.go == '1'
+        with:
+          node-version: "22"
+
+      - name: Build pages from site.json
+        if: steps.chk.outputs.go == '1'
+        shell: pwsh
+        run: ./Build-Site.ps1
+
+      - name: Safety checks
+        if: steps.chk.outputs.go == '1'
+        shell: pwsh
+        run: |
+          $bad = Get-ChildItem Site -Recurse -File | Where-Object { $_.Extension -in '.pem', '.key', '.pfx', '.p12' }
+          if ($bad) { Write-Error "Key files inside Site/"; exit 1 }
+          $big = Get-ChildItem Site -Recurse -File | Where-Object { $_.Length -ge 25MB }
+          if ($big) { Write-Error "Over the 25 MiB Cloudflare file limit"; exit 1 }
+
+      - name: Deploy to Cloudflare Pages (project ahmed-awad, production)
+        if: steps.chk.outputs.go == '1'
+        run: npx --yes wrangler@4 pages deploy Site --project-name ahmed-awad --branch main --commit-dirty=true --commit-hash "${{ steps.chk.outputs.sha }}" --commit-message "${{ steps.chk.outputs.sha }}"
+
+      - name: Check the live site
+        if: steps.chk.outputs.go == '1'
+        run: |
+          sleep 10
+          for p in '' 'ar/' 'nileplayer/version.json' 'nileplayer/android/android.json' 'planmark/version.json'; do
+            echo "$(curl -s -o /dev/null -w '%{http_code}' -H 'Cache-Control: no-cache' "https://ahmed-awad.pages.dev/$p") /$p"
+          done

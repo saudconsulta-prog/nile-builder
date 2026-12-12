@@ -50,3 +50,8 @@ jobs:
         env:
           BLOG_PUSH_TOKEN: ${{ secrets.BUILD_TOKEN }}
         run: pwsh -File ci/publish-to-blog.ps1 -Version "${{ inputs.version }}"
+
+  publish:
+    needs: build
+    uses: ./.github/workflows/deploy-blog.yml
+    secrets: inherit
