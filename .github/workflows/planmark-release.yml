@@ -1,0 +1,137 @@
+name: Release PlanMark (Windows)
+
+# Builds + signs PlanMark from its private source and publishes it to the blog (ahmed-awad.pages.dev/planmark).
+# Same idea as the Nile Player release here: this repo is public, so its runs need no paid Actions minutes.
+# It checks every 15 minutes whether release.json in saudconsulta-prog/planmark (main) asks for a version newer
+# than the live one; a cloud session releases just by pushing release.json, as before.
+# Writes release-status.json back to planmark, so a cloud session can follow the result with git alone.
+# Secrets: BUILD_TOKEN (contents read/write on planmark and ahmed-awad-site), PLANMARK_SIGNING_KEY (the cloud key),
+# CLOUDFLARE_API_TOKEN (used by deploy-blog.yml).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: planmark-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository_owner == 'saudconsulta-prog'
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.v.outputs.go }}
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - name: Newer version asked for?
+        id: v
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_TOKEN }}
+        run: |
+          want=$(gh api repos/saudconsulta-prog/planmark/contents/release.json?ref=main -H "Accept: application/vnd.github.raw" | jq -r .version)
+          live=$(curl -s "https://ahmed-awad.pages.dev/planmark/version.json?t=$(date +%s)" | jq -r .version)
+          st=$(gh api repos/saudconsulta-prog/planmark/contents/release-status.json?ref=main -H "Accept: application/vnd.github.raw" 2>/dev/null | jq -r '.version + " " + .status' || true)
+          echo "want=$want live=$live last=$st"
+          [ -n "$want" ] && [ -n "$live" ] && [ "$want" != null ] && [ "$live" != null ] || { echo "could not read the versions"; exit 1; }
+          go=$(python3 -c "import sys;v=lambda s:tuple(int(x) for x in s.split('.'));print('true' if v('$want')>v('$live') else 'false')")
+          # a version that already failed here is not retried every 15 minutes: bump release.json (or run this by hand) to retry
+          if [ "$st" = "$want failed" ] && [ "${{ github.event_name }}" = schedule ]; then go=false; echo "$want failed before: waiting for a new push or a manual run"; fi
+          echo "go=$go" >> "$GITHUB_OUTPUT"; echo "version=$want" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.go == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: saudconsulta-prog/planmark
+          ref: main
+          token: ${{ secrets.BUILD_TOKEN }}
+          path: PlanMark
+          fetch-depth: 0
+      - uses: actions/checkout@v5
+        with:
+          repository: saudconsulta-prog/ahmed-awad-site
+          ref: main
+          token: ${{ secrets.BUILD_TOKEN }}
+          path: AhmedAwadSite
+      - name: Notes
+        shell: pwsh
+        run: |
+          $r = Get-Content PlanMark/release.json -Raw -Encoding utf8 | ConvertFrom-Json
+          if ($r.version -ne '${{ needs.check.outputs.version }}') { throw "release.json changed during the run ($($r.version))" }
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP/notes.txt", $r.notes); [IO.File]::WriteAllText("$env:RUNNER_TEMP/notes_en.txt", $r.notes_en)
+      - uses: actions/setup-node@v5
+        with: { node-version: "22", package-manager-cache: false }
+      - name: Install
+        working-directory: PlanMark
+        run: npm ci --no-audit --no-fund
+      - name: Set version
+        working-directory: PlanMark
+        run: npm version "${{ needs.check.outputs.version }}" --no-git-tag-version --allow-same-version
+      - name: Build, sign and push to the blog repo
+        shell: pwsh
+        env:
+          PLANMARK_SIGNING_KEY: ${{ secrets.PLANMARK_SIGNING_KEY }}
+        run: |
+          if (-not $env:PLANMARK_SIGNING_KEY) { throw 'PLANMARK_SIGNING_KEY secret is missing' }
+          Copy-Item PlanMark/scripts/Publish-PlanMark.ps1 AhmedAwadSite/Publish-PlanMark.ps1 -Force
+          $a = @{ Version = '${{ needs.check.outputs.version }}'; Notes = [IO.File]::ReadAllText("$env:RUNNER_TEMP/notes.txt"); NotesEn = [IO.File]::ReadAllText("$env:RUNNER_TEMP/notes_en.txt"); Deploy = $true }
+          & ./AhmedAwadSite/Publish-PlanMark.ps1 @a
+          $j = [IO.File]::ReadAllBytes("AhmedAwadSite/Site/planmark/version.json"); $sig = [Convert]::FromBase64String((Get-Content AhmedAwadSite/Site/planmark/version.sig -Raw).Trim())
+          $r = New-Object Security.Cryptography.RSACryptoServiceProvider; $r.FromXmlString((Get-Content PlanMark/scripts/cloud-public-key.xml -Raw))
+          if (-not $r.VerifyData($j, 'SHA256', $sig)) { throw 'signature check failed' } else { 'signature OK' }
+      - name: Report a failed release
+        if: failure()
+        working-directory: PlanMark
+        shell: pwsh
+        run: |
+          git checkout -- package.json package-lock.json 2>$null; $global:LASTEXITCODE = 0
+          ./scripts/release-status.ps1 -Version '${{ needs.check.outputs.version }}' -Status failed -RunUrl '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}' -Branch main
+      - uses: actions/upload-artifact@v4
+        with:
+          name: planmark-package-json
+          path: |
+            PlanMark/package.json
+            PlanMark/package-lock.json
+
+  # the blog repo's own deploy runs are blocked too (private repo), so deploy from here, as Nile Player does
+  publish:
+    needs: build
+    uses: ./.github/workflows/deploy-blog.yml
+    secrets: inherit
+
+  confirm:
+    needs: [check, publish]
+    if: always() && needs.check.outputs.go == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: saudconsulta-prog/planmark
+          ref: main
+          token: ${{ secrets.BUILD_TOKEN }}
+          path: PlanMark
+      - uses: actions/download-artifact@v4
+        if: needs.publish.result == 'success'
+        with: { name: planmark-package-json, path: PlanMark }
+      - name: Wait until it is live, then record it
+        working-directory: PlanMark
+        shell: pwsh
+        run: |
+          $v = '${{ needs.check.outputs.version }}'; $run = '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'; $live = ''
+          if ('${{ needs.publish.result }}' -eq 'success') {
+            for ($i = 0; $i -lt 75; $i++) {
+              try { $live = (Invoke-RestMethod "https://ahmed-awad.pages.dev/planmark/version.json?t=$([DateTime]::UtcNow.Ticks)").version } catch { $live = '' }
+              if ($live -eq $v) { break }
+              Start-Sleep 20
+            }
+          }
+          if ($live -eq $v) { ./scripts/release-status.ps1 -Version $v -Status live -RunUrl $run -Branch main -WithVersionFiles }
+          else { git checkout -- package.json package-lock.json 2>$null; $global:LASTEXITCODE = 0; ./scripts/release-status.ps1 -Version $v -Status failed -RunUrl $run -Branch main; throw "$v is not live (live: $live)" }
