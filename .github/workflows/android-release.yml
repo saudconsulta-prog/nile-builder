@@ -1,0 +1,93 @@
+name: Release Nile Player (Android)
+
+# Builds + signs the Android APK from the private source and publishes it to the blog
+# (auto-deploys to Cloudflare Pages). Owner-run only. Secrets needed:
+#   BUILD_TOKEN                      fine-grained token: nile-player (Contents: read) + ahmed-awad-site (Contents: read & write)
+#   NILE_ANDROID_KEYSTORE_BASE64     base64 of the release keystore (.jks)
+#   NILE_ANDROID_KEYSTORE_PASSWORD   the keystore/key password
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, e.g. 1.11.0 (must be higher than the live Android one)'
+        required: true
+      notes:
+        description: 'Arabic release notes, separated by ;'
+        required: true
+      notes_en:
+        description: 'English release notes, separated by ; (optional)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: saudconsulta-prog/nile-player
+          ref: main
+          token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Compute versionCode
+        id: vc
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then echo "Bad version: $VERSION"; exit 1; fi
+          IFS=. read -r MA MI PA <<< "$VERSION"
+          echo "code=$((MA * 10000 + MI * 100 + PA))" >> "$GITHUB_OUTPUT"
+
+      - name: Decode keystore
+        env:
+          KS: ${{ secrets.NILE_ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          [ -n "$KS" ] || { echo "NILE_ANDROID_KEYSTORE_BASE64 secret is missing"; exit 1; }
+          echo "$KS" | base64 -d > "$RUNNER_TEMP/nile-release.jks"
+
+      - name: Build signed APK
+        working-directory: android
+        env:
+          NILE_KEYSTORE_FILE: ${{ runner.temp }}/nile-release.jks
+          NILE_KEYSTORE_PASSWORD: ${{ secrets.NILE_ANDROID_KEYSTORE_PASSWORD }}
+          NILE_KEY_ALIAS: nile
+          NILE_KEY_PASSWORD: ${{ secrets.NILE_ANDROID_KEYSTORE_PASSWORD }}
+          VERSION: ${{ inputs.version }}
+        run: ./gradlew :app:assembleRelease -PnileVersionName="$VERSION" -PnileVersionCode=${{ steps.vc.outputs.code }} --no-daemon --quiet
+
+      - name: Stage release files
+        env:
+          VERSION: ${{ inputs.version }}
+          NOTES: ${{ inputs.notes }}
+          NOTES_EN: ${{ inputs.notes_en }}
+          VCODE: ${{ steps.vc.outputs.code }}
+        run: |
+          set -e
+          mkdir -p release-android
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          [ -f "$APK" ] || { echo "signed APK not found"; exit 1; }
+          OUT="release-android/NilePlayer-${VERSION}.apk"
+          cp "$APK" "$OUT"
+          SHA=$(sha256sum "$OUT" | awk '{print toupper($1)}')
+          NOTES_NL=$(printf '%s' "$NOTES" | sed 's/[[:space:]]*;[[:space:]]*/\n/g')
+          jq -n --arg app "nileplayer-android" --argjson versionCode "$VCODE" --arg versionName "$VERSION" \
+            --arg apk "NilePlayer-${VERSION}.apk" --arg sha256 "$SHA" --arg notes "$NOTES_NL" --arg notes_en "$NOTES_EN" \
+            --arg date "$(date +%F)" \
+            '{app:$app, versionCode:$versionCode, versionName:$versionName, apk:$apk, sha256:$sha256, notes:$notes, notes_en:$notes_en, date:$date}' \
+            > release-android/android.json
+          cat release-android/android.json
+
+      - name: Publish to blog (auto-deploy)
+        env:
+          BLOG_PUSH_TOKEN: ${{ secrets.BUILD_TOKEN }}
+        run: bash ci/publish-android-to-blog.sh "${{ inputs.version }}"

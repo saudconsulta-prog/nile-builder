@@ -1,0 +1,52 @@
+name: Release Nile Player (Windows)
+
+# Builds + signs the Windows version from the private source and publishes it to the blog.
+# Owner-run only. Secrets needed: BUILD_TOKEN (as above) and NILE_SIGN_KEY (the existing update-signing key).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number, e.g. 1.5.2 (must be higher than the live one)'
+        required: true
+      notes:
+        description: 'Arabic release notes, separated by ;'
+        required: true
+      notes_en:
+        description: 'English release notes, separated by ; (optional)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.actor == github.repository_owner
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: saudconsulta-prog/nile-player
+          ref: main
+          token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build and sign
+        shell: pwsh
+        env:
+          NILE_SIGN_KEY: ${{ secrets.NILE_SIGN_KEY }}
+        run: pwsh -File ci/build-release.ps1 -Version "${{ inputs.version }}" -Notes "${{ inputs.notes }}" -NotesEn "${{ inputs.notes_en }}"
+
+      - name: Publish to blog (auto-deploy)
+        shell: pwsh
+        env:
+          BLOG_PUSH_TOKEN: ${{ secrets.BUILD_TOKEN }}
+        run: pwsh -File ci/publish-to-blog.ps1 -Version "${{ inputs.version }}"

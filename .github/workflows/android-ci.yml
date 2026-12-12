@@ -1,0 +1,39 @@
+name: Android build check
+
+# Compiles the Android app from the private source to verify a branch builds. Owner-run only.
+# Nothing is uploaded (this repository is public): only pass/fail is shown.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch or commit of the private source to build'
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-ci-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: saudconsulta-prog/nile-player
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew :app:assembleDebug --no-daemon --quiet
