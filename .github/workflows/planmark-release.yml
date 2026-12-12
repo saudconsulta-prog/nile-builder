@@ -1,4 +1,5 @@
 name: Release PlanMark (Windows)
+# PlanMark © Ahmed Awad. All rights reserved. The PlanMark source is private and is not in this repository.
 
 # Builds + signs PlanMark from its private source and publishes it to the blog (ahmed-awad.pages.dev/planmark).
 # Same idea as the Nile Player release here: this repo is public, so its runs need no paid Actions minutes.
