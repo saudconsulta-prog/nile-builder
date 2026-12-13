@@ -1,0 +1,31 @@
+name: Check Windows update-signing key (owner only)
+
+# Confirms the NILE_SIGN_KEY secret is set and matches a public key built into the app.
+# Prints only OK / MISMATCH / MISSING — never the key. Publishes nothing.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: saudconsulta-prog/nile-player
+          ref: main
+          token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
+      - name: Compare
+        env:
+          NILE_SIGN_KEY: ${{ secrets.NILE_SIGN_KEY }}
+        run: |
+          node -e "
+          const c=require('crypto'),fs=require('fs');
+          if(!process.env.NILE_SIGN_KEY){console.log('MISSING');process.exit(1)}
+          let n; try{n=c.createPublicKey(c.createPrivateKey(process.env.NILE_SIGN_KEY)).export({format:'jwk'}).n}catch(e){console.log('UNREADABLE (not a PEM private key)');process.exit(1)}
+          const s=fs.readFileSync('electron/updater.js','utf8');
+          if(s.includes(n)){console.log('OK: key matches the app')}else{console.log('MISMATCH: not the app key');process.exit(1)}"
