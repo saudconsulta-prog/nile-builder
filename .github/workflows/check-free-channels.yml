@@ -1,0 +1,44 @@
+name: Check free channels
+
+# Checks that each free European channel listed by the Nile Player API (GET /api/free) still answers.
+# The list is public broadcaster streams only; no secrets or subscription data are used. Owner-run only.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check streams
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, concurrent.futures as cf
+          UA = {"User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"}
+          def get(u):
+              r = urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=15)
+              return r.status, r.geturl(), r.read(4096).decode("utf-8", "ignore")
+          lst = json.loads(urllib.request.urlopen("https://nileplayer-api.saudconsulta.workers.dev/api/free", timeout=30).read())
+          def check(c):
+              try:
+                  st, final, t = get(c["u"])
+                  if "#EXTM3U" not in t: return c, f"BAD {st} not a playlist"
+                  lines = [l for l in t.splitlines() if l and not l.startswith("#")]
+                  if lines:  # follow one level (variant or first segment)
+                      nxt = urllib.parse.urljoin(final, lines[0])
+                      st2, _, _ = get(nxt)
+                      if st2 >= 400: return c, f"BAD child {st2}"
+                  return c, "OK"
+              except Exception as e:
+                  return c, "BAD " + str(e)[:80]
+          import urllib.parse
+          with cf.ThreadPoolExecutor(12) as ex: res = list(ex.map(check, lst["ch"]))
+          ok = [c for c, s in res if s == "OK"]
+          print(f"OK {len(ok)} / {len(res)}")
+          for c, s in res:
+              if s != "OK": print(f"DEAD\t{c['id']}\t{s}")
+          PY
