@@ -22,7 +22,7 @@ jobs:
           def get(u):
               r = urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=15)
               return r.status, r.geturl(), r.read(4096).decode("utf-8", "ignore")
-          lst = json.loads(urllib.request.urlopen("https://nileplayer-api.saudconsulta.workers.dev/api/free", timeout=30).read())
+          lst = json.loads(urllib.request.urlopen(urllib.request.Request("https://nileplayer-api.saudconsulta.workers.dev/api/free", headers=UA), timeout=30).read())
           def check(c):
               try:
                   st, final, t = get(c["u"])
