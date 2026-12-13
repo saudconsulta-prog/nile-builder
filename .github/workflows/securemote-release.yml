@@ -1,0 +1,243 @@
+name: Release SecureRemote (Windows)
+# SecureRemote © Ahmed Awad. All rights reserved. The SecureRemote source is private and is not in this repository.
+
+# Builds + signs SecureRemote from its private source and publishes it to the blog
+# (ahmed-awad.pages.dev/secureremote). Same idea as the Nile Player / PlanMark releases here:
+# this repo is public, so its runs need no paid Actions minutes.
+# It checks every 15 minutes whether release.json in saudconsulta-prog/remote-desktop-tool (main)
+# asks for a version newer than the live one; a cloud session releases just by pushing release.json.
+# Writes release-status.json back to remote-desktop-tool so a cloud session can follow with git alone.
+# Secrets: BUILD_TOKEN (contents read on remote-desktop-tool, read/write on ahmed-awad-site, and
+# read/write on remote-desktop-tool for the status file), SECUREREMOTE_SIGN_KEY (the Ed25519 update
+# key, PEM), CLOUDFLARE_API_TOKEN (used by deploy-blog.yml).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build, e.g. 2.2.0 (must match version.py and be newer than live)'
+        required: false
+        default: ''
+  schedule:
+    - cron: '4,19,34,49 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: securemote-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository_owner == 'saudconsulta-prog'
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.v.outputs.go }}
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - name: Newer version asked for?
+        id: v
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_TOKEN }}
+          MANUAL: ${{ inputs.version }}
+        run: |
+          want=$(gh api repos/saudconsulta-prog/remote-desktop-tool/contents/release.json?ref=main -H "Accept: application/vnd.github.raw" | jq -r .version)
+          live=$(curl -s "https://ahmed-awad.pages.dev/secureremote/version.json?t=$(date +%s)" | jq -r .version)
+          st=$(gh api repos/saudconsulta-prog/remote-desktop-tool/contents/release-status.json?ref=main -H "Accept: application/vnd.github.raw" 2>/dev/null | jq -r '.version + " " + .status' || true)
+          echo "want=$want live=$live last=$st manual=$MANUAL"
+          [ -n "$want" ] && [ -n "$live" ] && [ "$want" != null ] && [ "$live" != null ] || { echo "could not read the versions"; exit 1; }
+          go=$(python3 -c "import sys;v=lambda s:tuple(int(x) for x in s.split('.'));print('true' if v('$want')>v('$live') else 'false')")
+          # a version that already failed here is not retried every 15 minutes: push release.json again (or run by hand) to retry
+          if [ "$st" = "$want failed" ] && [ "${{ github.event_name }}" = schedule ]; then go=false; echo "$want failed before: waiting for a new push or a manual run"; fi
+          if [ -n "$MANUAL" ] && [ "$MANUAL" != "$want" ]; then echo "manual input $MANUAL != release.json $want"; exit 1; fi
+          echo "go=$go" >> "$GITHUB_OUTPUT"; echo "version=$want" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.go == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: saudconsulta-prog/remote-desktop-tool
+          ref: main
+          token: ${{ secrets.BUILD_TOKEN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: saudconsulta-prog/ahmed-awad-site
+          ref: main
+          token: ${{ secrets.BUILD_TOKEN }}
+          path: site
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        working-directory: src
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller pyflakes
+
+      - name: Version matches release.json
+        working-directory: src
+        shell: bash
+        run: |
+          v=$(python -c 'from version import __version__; print(__version__)')
+          echo "APP_VERSION=$v" >> "$GITHUB_ENV"
+          [ "$v" = "${{ needs.check.outputs.version }}" ] || { echo "version.py ($v) != release.json (${{ needs.check.outputs.version }}) - bump version.py"; exit 1; }
+          notes=$(gh api repos/saudconsulta-prog/remote-desktop-tool/contents/release.json?ref=main -H "Accept: application/vnd.github.raw" | python -c 'import json,sys;print(json.load(sys.stdin).get("notes",""))')
+          echo "REL_NOTES<<EOF" >> "$GITHUB_ENV"; echo "$notes" >> "$GITHUB_ENV"; echo "EOF" >> "$GITHUB_ENV"
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_TOKEN }}
+
+      - name: Find the Opus library (opus.dll from PyOgg)
+        working-directory: src
+        run: |
+          $d = python -c "import importlib.util, os; print(os.path.dirname(importlib.util.find_spec('pyogg').origin))"
+          if (!(Test-Path "$d\opus.dll")) { throw "opus.dll not found in $d" }
+          "OPUS_DLL=$d\opus.dll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Fetch the OpenH264 library (Cisco official binary, for H.264 video)
+        working-directory: src
+        shell: pwsh
+        run: |
+          $url = "http://ciscobinary.openh264.org/openh264-2.3.0-win64.dll.bz2"
+          python -c "import urllib.request, bz2, sys; d = bz2.decompress(urllib.request.urlopen(sys.argv[1], timeout=180).read()); open('openh264.dll','wb').write(d); print('openh264.dll bytes', len(d))" $url
+          if (!(Test-Path openh264.dll)) { throw "openh264.dll was not produced" }
+          "OpenH264 sha256: $((Get-FileHash openh264.dll -Algorithm SHA256).Hash)"
+          "SECUREREMOTE_OPENH264=$(Resolve-Path openh264.dll)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Lint + unit tests
+        working-directory: src
+        env:
+          REQUIRE_OPUS: "1"
+        run: |
+          python -m pyflakes app.py gui.py agent.py agent_api.py cloud.py desktop.py winservice.py client_core.py common.py updater.py viewer.py privacy.py keycapture.py clip.py chatui.py dropfiles.py tiles.py audio.py videnc.py wol.py websec.py avirec.py
+          python -m unittest tests.test_updater tests.test_keycapture tests.test_tiles tests.test_audio tests.test_web tests.test_avirec tests.test_videnc -v
+
+      - name: Build app (PyInstaller, one folder)
+        working-directory: src
+        run: >
+          python -m PyInstaller --noconfirm --onedir --noconsole --name SecureRemote
+          --icon assets\icon.ico --add-data "assets;assets"
+          --collect-data customtkinter
+          --add-binary "${{ env.OPUS_DLL }};."
+          --add-binary "openh264.dll;."
+          --hidden-import win32timezone --hidden-import servicemanager
+          app.py
+
+      - name: Check that Opus and OpenH264 are bundled
+        working-directory: src
+        run: |
+          if (!(Test-Path dist\SecureRemote\_internal\opus.dll)) { throw "opus.dll missing from the build" }
+          if (!(Test-Path dist\SecureRemote\_internal\openh264.dll)) { throw "openh264.dll missing from the build" }
+
+      - name: Smoke test the built app (direct connection)
+        working-directory: src
+        env:
+          SMOKE_HOST_ARGS: --headless-host
+        run: python tests/smoke_test.py dist\SecureRemote\SecureRemote.exe test-output dist\SecureRemote\SecureRemote.exe
+
+      - name: Build installer (Inno Setup)
+        working-directory: src
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc "/DMyAppVersion=$env:APP_VERSION" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $size = (Get-Item installer-out\SecureRemote-Setup.exe).Length
+          "Installer size: {0:N1} MiB" -f ($size / 1MB)
+          if ($size -ge 25MB) { Write-Error "Installer is over the 25 MiB Cloudflare Pages file limit"; exit 1 }
+
+      - name: Sign the update manifest (Ed25519 key, checked against updater.py)
+        working-directory: src
+        shell: bash
+        env:
+          SIGN_KEY: ${{ secrets.SECUREREMOTE_SIGN_KEY }}
+        run: |
+          [ -n "$SIGN_KEY" ] || { echo "SECUREREMOTE_SIGN_KEY secret is missing"; exit 1; }
+          k="$RUNNER_TEMP/sign.pem"; printf '%s\n' "$SIGN_KEY" > "$k"
+          cp installer-out/SecureRemote-Setup.exe SecureRemote-Setup.exe
+          python tools/release_manifest.py --installer SecureRemote-Setup.exe --key "$k" --out "$RUNNER_TEMP/rel" --notes "$REL_NOTES"
+          rm -f "$k"
+          python - <<'PY'
+          import hashlib, os, updater
+          out = os.environ["RUNNER_TEMP"] + "/rel"
+          raw = open(out + "/version.json", "rb").read()
+          m = updater.verify_manifest(raw, open(out + "/version.sig", "rb").read())
+          exe = hashlib.sha256(open("SecureRemote-Setup.exe", "rb").read()).hexdigest()
+          assert m["version"] == __import__("version").__version__, "manifest != version.py"
+          assert m["sha256"] == exe, "signed manifest is for a different build; bump version.py"
+          print("signature OK with the key pinned in updater.py; sha256", exe)
+          PY
+
+      - name: Publish to the blog repo (ahmed-awad-site)
+        shell: bash
+        env:
+          BUILD_TOKEN: ${{ secrets.BUILD_TOKEN }}
+        run: |
+          d="site/Site/secureremote"
+          mkdir -p "$d"
+          cp src/installer-out/SecureRemote-Setup.exe "$d/SecureRemote-Setup.exe"
+          cp "$RUNNER_TEMP/rel/version.json" "$RUNNER_TEMP/rel/version.sig" "$d/"
+          python - "site/site.json" "$APP_VERSION" <<'PY'
+          import datetime, re, sys
+          p, v = sys.argv[1], sys.argv[2]
+          s = open(p, "rb").read()
+          i = s.index(b'"id": "secureremote"')
+          j = s.index(b'"features"', i)
+          part = s[i:j]
+          part = re.sub(rb'"version": "[^"]*"', b'"version": "' + v.encode() + b'"', part, count=1)
+          part = re.sub(rb'"date": "[^"]*"', b'"date": "' + datetime.date.today().isoformat().encode() + b'"', part, count=1)
+          open(p, "wb").write(s[:i] + part + s[j:])
+          PY
+          cd site
+          git config user.name "saudconsulta-prog"
+          git config user.email "367099347+saudconsulta-prog@users.noreply.github.com"
+          git add -- Site/secureremote site.json
+          if git diff --cached --quiet; then echo "Blog already has $APP_VERSION"; exit 0; fi
+          git commit -q -m "SecureRemote $APP_VERSION (signed, from nile-builder run ${GITHUB_RUN_ID})"
+          url="https://x-access-token:${BUILD_TOKEN}@github.com/saudconsulta-prog/ahmed-awad-site.git"
+          for i in 1 2 3 4 5; do
+            git push -q "$url" HEAD:main && break
+            [ "$i" = 5 ] && { echo "could not push to the blog"; exit 1; }
+            sleep $((i * 10)); git pull -q --rebase "$url" main
+          done
+
+  publish:
+    needs: build
+    uses: ./.github/workflows/deploy-blog.yml
+    secrets: inherit
+
+  confirm:
+    needs: [check, publish]
+    if: always() && needs.check.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait until it is live, then record it
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_TOKEN }}
+        run: |
+          v='${{ needs.check.outputs.version }}'; run="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"; live=''
+          if [ '${{ needs.publish.result }}' = success ]; then
+            for i in $(seq 1 75); do
+              live=$(curl -s "https://ahmed-awad.pages.dev/secureremote/version.json?t=$(date +%s)" | jq -r .version 2>/dev/null || echo '')
+              [ "$live" = "$v" ] && break
+              sleep 20
+            done
+          fi
+          status=$([ "$live" = "$v" ] && echo live || echo failed)
+          echo "live=$live status=$status"
+          sha=$(gh api repos/saudconsulta-prog/remote-desktop-tool/contents/release-status.json?ref=main --jq .sha 2>/dev/null || true)
+          b64=$(python3 -c "import base64,json;print(base64.b64encode(json.dumps({'version':'$v','status':'$status','run':'$run'},indent=2).encode()).decode())")
+          gh api -X PUT repos/saudconsulta-prog/remote-desktop-tool/contents/release-status.json \
+            -f message="release-status: $v $status" -f content="$b64" ${sha:+-f sha="$sha"} -f branch=main || echo "status write skipped"
+          [ "$status" = live ] || { echo "$v is not live (live: $live)"; exit 1; }

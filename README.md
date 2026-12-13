@@ -9,3 +9,6 @@ Only the repository owner can run these workflows.
 
 PlanMark is built here the same way: its source is private and is not in this repository.
 PlanMark © Ahmed Awad. All rights reserved. No license is granted to copy, modify or redistribute.
+
+SecureRemote is built here the same way: its source is private and is not in this repository.
+SecureRemote © Ahmed Awad. All rights reserved. No license is granted to copy, modify or redistribute.
