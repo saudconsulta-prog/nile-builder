@@ -1,0 +1,87 @@
+name: Car build Nile Player (Android 13 target, owner only)
+
+# Builds + signs the Android APK for car head units (BYD etc.), which only accept apps built for
+# Android 13 or older (targetSdk 33). Same app, same key, same version as the public release.
+# Published to /nileplayer/car/ and /npc.apk; android.json is NOT touched. Owner-run only. Secrets: BUILD_TOKEN, NILE_ANDROID_KEY (same as release).
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch of the private source to build'
+        required: true
+        default: 'main'
+      version:
+        description: 'Version (normally the live public one, e.g. 1.21.0)'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: saudconsulta-prog/nile-player
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Compute versionCode
+        id: vc
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then echo "Bad version: $VERSION"; exit 1; fi
+          IFS=. read -r MA MI PA <<< "$VERSION"
+          echo "code=$((MA * 10000 + MI * 100 + PA))" >> "$GITHUB_OUTPUT"
+
+      - name: Decode keystore
+        env:
+          KEY: ${{ secrets.NILE_ANDROID_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "NILE_ANDROID_KEY secret is missing"; exit 1; }
+          PW=$(printf '%s\n' "$KEY" | head -n1 | tr -d '\r')
+          echo "::add-mask::$PW"
+          printf '%s\n' "$KEY" | tail -n +2 | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/nile-release.jks"
+          echo "NILE_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+          echo "NILE_KEY_PASSWORD=$PW" >> "$GITHUB_ENV"
+
+      - name: Build signed APK
+        working-directory: android
+        env:
+          NILE_KEYSTORE_FILE: ${{ runner.temp }}/nile-release.jks
+          NILE_KEY_ALIAS: nile
+          VERSION: ${{ inputs.version }}
+        run: ./gradlew :app:assembleRelease -PnileVersionName="$VERSION" -PnileVersionCode=${{ steps.vc.outputs.code }} -PnileTargetSdk=33 --no-daemon --quiet
+
+      - name: Put the APK on the car link (android.json untouched)
+        env:
+          TOKEN: ${{ secrets.BUILD_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          [ -f "$APK" ] || { echo "signed APK not found"; exit 1; }
+          WORK="$(mktemp -d)"
+          git clone --depth 1 --quiet "https://x-access-token:${TOKEN}@github.com/saudconsulta-prog/ahmed-awad-site.git" "$WORK"
+X
+          cd "$WORK"
+          git config user.name 'nile-player-ci'; git config user.email 'ci@users.noreply.github.com'
+          git add Site/nileplayer/car Site/npc.apk
+          git diff --cached --quiet && { echo "No change"; exit 0; }
+          git commit -q -m "nileplayer-android: car build ${VERSION} (targetSdk 33)"
+          git push origin HEAD:main || { git fetch --depth 1 origin main; git merge --no-edit origin/main; git push origin HEAD:main; }
+          echo "Car APK placed at /nileplayer/car/NilePlayer-car.apk and /npc.apk"
+
+  publish:
+    needs: build
+    uses: ./.github/workflows/deploy-blog.yml
+    secrets: inherit
