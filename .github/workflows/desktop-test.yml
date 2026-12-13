@@ -1,0 +1,54 @@
+name: Test build Nile Player (Windows, owner only)
+
+# Builds the Windows installer from a branch of the private source for the owner to try before a
+# public release. It does NOT touch version.json / version.sig, so no customer PC is offered it.
+# The installer goes to a release of the owner's private blog repo (needs sign-in to download).
+# Secrets: BUILD_TOKEN (nile-player: read; ahmed-awad-site: contents read & write).
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch of the private source to build'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.actor == github.repository_owner
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: saudconsulta-prog/nile-player
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build installer (version unchanged, so the next public release still updates it)
+        shell: pwsh
+        run: |
+          npx.cmd electron-builder --win nsis --x64 --publish never
+          if ($LASTEXITCODE) { throw "electron-builder failed" }
+          $f = Get-ChildItem dist -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $f) { throw 'installer not found' }
+          Copy-Item $f.FullName "$env:RUNNER_TEMP\NilePlayer-TEST-setup.exe"
+
+      - name: Put it on the owner's private test release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_TOKEN }}
+        run: |
+          $repo = 'saudconsulta-prog/ahmed-awad-site'
+          gh release delete nileplayer-test --repo $repo --yes --cleanup-tag 2>$null
+          gh release create nileplayer-test "$env:RUNNER_TEMP\NilePlayer-TEST-setup.exe" --repo $repo --prerelease --title 'Nile Player TEST (owner only)' --notes 'Test build, not offered as an update.'
+          if ($LASTEXITCODE) { throw 'release upload failed' }
