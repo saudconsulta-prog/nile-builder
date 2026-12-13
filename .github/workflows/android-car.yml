@@ -72,7 +72,11 @@ jobs:
           [ -f "$APK" ] || { echo "signed APK not found"; exit 1; }
           WORK="$(mktemp -d)"
           git clone --depth 1 --quiet "https://x-access-token:${TOKEN}@github.com/saudconsulta-prog/ahmed-awad-site.git" "$WORK"
-X
+          mkdir -p "$WORK/Site/nileplayer/car"
+          rm -f "$WORK/Site/nileplayer/car/"*.apk
+          cp "$APK" "$WORK/Site/nileplayer/car/NilePlayer-car.apk"
+          cp "$APK" "$WORK/Site/npc.apk"
+          echo "car ${VERSION} targetSdk 33 $(date +%F)" > "$WORK/Site/nileplayer/car/version.txt"
           cd "$WORK"
           git config user.name 'nile-player-ci'; git config user.email 'ci@users.noreply.github.com'
           git add Site/nileplayer/car Site/npc.apk
