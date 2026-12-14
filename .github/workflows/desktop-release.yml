@@ -17,7 +17,7 @@ on:
         default: ''
 
 permissions:
-  contents: read
+  contents: write   # the portable .exe is attached to a GitHub Release here (too big for the blog)
 
 jobs:
   build:
@@ -43,7 +43,17 @@ jobs:
         shell: pwsh
         env:
           NILE_SIGN_KEY: ${{ secrets.NILE_SIGN_KEY }}
-        run: pwsh -File ci/build-release.ps1 -Version "${{ inputs.version }}" -Notes "${{ inputs.notes }}" -NotesEn "${{ inputs.notes_en }}"
+        run: pwsh -File ci/build-release.ps1 -Version "${{ inputs.version }}" -Notes "${{ inputs.notes }}" -NotesEn "${{ inputs.notes_en }}" -PortableUrl "https://github.com/${{ github.repository }}/releases/download/v${{ inputs.version }}/NilePlayer-Portable.exe"
+
+      # The portable .exe goes up BEFORE the blog's version.json points at it.
+      - name: Portable build → GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ inputs.version }}
+        run: |
+          gh release create "v$env:VER" "release/portable/NilePlayer-Portable.exe" --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "Nile Player $env:VER (Windows portable)" --notes "Nile Player for Windows, portable: one file, no install. Keep it in any folder (or a USB stick); its data is saved next to it in NilePlayer-Data."
+          if ($LASTEXITCODE) { throw "gh release create failed" }
 
       - name: Publish to blog (auto-deploy)
         shell: pwsh
