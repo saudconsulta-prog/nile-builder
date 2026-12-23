@@ -11,6 +11,9 @@ on:
         type: boolean
         default: true
   workflow_call:
+    secrets:   # a caller can pass just these two instead of "inherit" (planmark-release.yml does)
+      BUILD_TOKEN: { required: false }
+      CLOUDFLARE_API_TOKEN: { required: false }
   schedule:
     - cron: '17 */2 * * *'
 

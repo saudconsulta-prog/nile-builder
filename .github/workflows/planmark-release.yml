@@ -6,10 +6,19 @@ name: Release PlanMark (Windows)
 # It checks every 15 minutes whether release.json in saudconsulta-prog/planmark (main) asks for a version newer
 # than the live one; a cloud session releases just by pushing release.json, as before.
 # Writes release-status.json back to planmark, so a cloud session can follow the result with git alone.
+#
+# The signing key is only in the "sign" job (advanced check 2026-12-23, A-1):
+#   build    npm packages, tests and the build; no signing key, and no token left on disk
+#   sign     ci/planmark/sign-release.mjs only (Node's own modules), on a fresh machine; checks the files by hash, then signs
+#   blog     checks the signature and the hashes again, then pushes to the blog repo; no signing key, no npm packages
+# Never add an install, a test or an action that is not pinned to the sign job (npm run test:signing in planmark checks this).
+# Test run without publishing (builds and signs, then stops): run it by hand with "publish" off.
 # Secrets: BUILD_TOKEN (contents read/write on planmark and ahmed-awad-site), PLANMARK_SIGNING_KEY (the cloud key),
 # CLOUDFLARE_API_TOKEN (used by deploy-blog.yml).
 on:
   workflow_dispatch:
+    inputs:
+      publish: { description: "Publish to the blog (off = build and sign only, as a test)", type: boolean, default: true }
   schedule:
     - cron: '7,22,37,52 * * * *'
 
@@ -27,13 +36,21 @@ jobs:
     outputs:
       go: ${{ steps.v.outputs.go }}
       version: ${{ steps.v.outputs.version }}
+      channel: ${{ steps.v.outputs.channel }}
+      sha: ${{ steps.v.outputs.sha }}
     steps:
       - name: Newer version asked for?
         id: v
         env:
           GH_TOKEN: ${{ secrets.BUILD_TOKEN }}
+          TEST_RUN: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish }}
         run: |
-          want=$(gh api repos/saudconsulta-prog/planmark/contents/release.json?ref=main -H "Accept: application/vnd.github.raw" | jq -r .version)
+          # every job below works from this one commit
+          sha=$(gh api repos/saudconsulta-prog/planmark/commits/main --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "could not read main"; exit 1; }
+          rel=$(gh api "repos/saudconsulta-prog/planmark/contents/release.json?ref=$sha" -H "Accept: application/vnd.github.raw")
+          want=$(jq -r .version <<< "$rel")
+          channel=$(jq -r 'if .channel == "now" then "now" else "staged" end' <<< "$rel")
           live=$(curl -s "https://ahmed-awad.pages.dev/planmark/version.json?t=$(date +%s)" | jq -r .version)
           st=$(gh api repos/saudconsulta-prog/planmark/contents/release-status.json?ref=main -H "Accept: application/vnd.github.raw" 2>/dev/null | jq -r '.version + " " + .status' || true)
           echo "want=$want live=$live last=$st"
@@ -41,34 +58,27 @@ jobs:
           go=$(python3 -c "import sys;v=lambda s:tuple(int(x) for x in s.split('.'));print('true' if v('$want')>v('$live') else 'false')")
           # a version that already failed here is not retried every 15 minutes: bump release.json (or run this by hand) to retry
           if [ "$st" = "$want failed" ] && [ "${{ github.event_name }}" = schedule ]; then go=false; echo "$want failed before: waiting for a new push or a manual run"; fi
-          echo "go=$go" >> "$GITHUB_OUTPUT"; echo "version=$want" >> "$GITHUB_OUTPUT"
+          if [ "$TEST_RUN" = true ]; then go=true; echo "test run: $want is built and signed, not published"; fi
+          { echo "go=$go"; echo "version=$want"; echo "channel=$channel"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
 
+  # npm packages and tests run here: no signing key, and the token is not left on disk
   build:
     needs: check
     if: needs.check.outputs.go == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
+    outputs:
+      manifest: ${{ steps.out.outputs.manifest }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: saudconsulta-prog/planmark
-          ref: main
+          ref: ${{ needs.check.outputs.sha }}
           token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
           path: PlanMark
           fetch-depth: 0
-      - uses: actions/checkout@v5
-        with:
-          repository: saudconsulta-prog/ahmed-awad-site
-          ref: main
-          token: ${{ secrets.BUILD_TOKEN }}
-          path: AhmedAwadSite
-      - name: Notes
-        shell: pwsh
-        run: |
-          $r = Get-Content PlanMark/release.json -Raw -Encoding utf8 | ConvertFrom-Json
-          if ($r.version -ne '${{ needs.check.outputs.version }}') { throw "release.json changed during the run ($($r.version))" }
-          [IO.File]::WriteAllText("$env:RUNNER_TEMP/notes.txt", $r.notes); [IO.File]::WriteAllText("$env:RUNNER_TEMP/notes_en.txt", $r.notes_en)
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with: { node-version: "22", package-manager-cache: false }
       - name: Install
         working-directory: PlanMark
@@ -76,52 +86,106 @@ jobs:
       - name: Set version
         working-directory: PlanMark
         run: npm version "${{ needs.check.outputs.version }}" --no-git-tag-version --allow-same-version
-      - name: Build, sign and push to the blog repo
+      - name: Check and build (unsigned)
         shell: pwsh
+        run: |
+          $r = Get-Content PlanMark/release.json -Raw -Encoding utf8 | ConvertFrom-Json
+          & ./PlanMark/scripts/release-build.ps1 -Version '${{ needs.check.outputs.version }}' -Notes $r.notes -NotesEn $r.notes_en
+      - name: Collect the unsigned files
+        id: out
+        shell: pwsh
+        run: |
+          $d = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/unsigned"
+          foreach ($f in 'PlanMark-Setup.exe', 'app-${{ needs.check.outputs.version }}.zip', 'version.json') { Copy-Item "PlanMark/release/planmark/$f" $d -ErrorAction Stop }
+          $h = (Get-FileHash "$d/version.json" -Algorithm SHA256).Hash.ToLower()   # version.json holds the hashes of the other two
+          "manifest=$h" | Add-Content $env:GITHUB_OUTPUT; "unsigned version.json $h"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: planmark-unsigned
+          path: ${{ runner.temp }}/unsigned
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  # the only job with the signing key: nothing is installed, and nothing from the build is run
+  sign:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: ci/planmark
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: planmark-unsigned, path: "${{ runner.temp }}/unsigned" }
+      - name: Check the hashes and sign
         env:
           PLANMARK_SIGNING_KEY: ${{ secrets.PLANMARK_SIGNING_KEY }}
-        run: |
-          if (-not $env:PLANMARK_SIGNING_KEY) { throw 'PLANMARK_SIGNING_KEY secret is missing' }
-          Copy-Item PlanMark/scripts/Publish-PlanMark.ps1 AhmedAwadSite/Publish-PlanMark.ps1 -Force
-          $a = @{ Version = '${{ needs.check.outputs.version }}'; Notes = [IO.File]::ReadAllText("$env:RUNNER_TEMP/notes.txt"); NotesEn = [IO.File]::ReadAllText("$env:RUNNER_TEMP/notes_en.txt"); Deploy = $true }
-          & ./AhmedAwadSite/Publish-PlanMark.ps1 @a
-          $j = [IO.File]::ReadAllBytes("AhmedAwadSite/Site/planmark/version.json"); $sig = [Convert]::FromBase64String((Get-Content AhmedAwadSite/Site/planmark/version.sig -Raw).Trim())
-          $r = New-Object Security.Cryptography.RSACryptoServiceProvider; $r.FromXmlString((Get-Content PlanMark/scripts/cloud-public-key.xml -Raw))
-          if (-not $r.VerifyData($j, 'SHA256', $sig)) { throw 'signature check failed' } else { 'signature OK' }
-      - name: Report a failed release
-        if: failure()
-        working-directory: PlanMark
+          VERSION: ${{ needs.check.outputs.version }}
+          CHANNEL: ${{ needs.check.outputs.channel }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest }}
+        run: node ci/planmark/sign-release.mjs "$RUNNER_TEMP/unsigned" "$RUNNER_TEMP/signed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: planmark-signed
+          path: ${{ runner.temp }}/signed
+          if-no-files-found: error
+          retention-days: 3
+
+  # checks the signature and the hashes again, then pushes to the blog repo
+  blog:
+    needs: [check, sign]
+    if: github.event_name == 'schedule' || inputs.publish
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: saudconsulta-prog/planmark
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: scripts
+          path: PlanMark
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: saudconsulta-prog/ahmed-awad-site
+          ref: main
+          token: ${{ secrets.BUILD_TOKEN }}
+          path: AhmedAwadSite
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: planmark-unsigned, path: "${{ runner.temp }}/unsigned" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: planmark-signed, path: "${{ runner.temp }}/signed" }
+      - name: Push to the blog repo
         shell: pwsh
         run: |
-          git checkout -- package.json package-lock.json 2>$null; $global:LASTEXITCODE = 0
-          ./scripts/release-status.ps1 -Version '${{ needs.check.outputs.version }}' -Status failed -RunUrl '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}' -Branch main
-      - uses: actions/upload-artifact@v4
-        with:
-          name: planmark-package-json
-          path: |
-            PlanMark/package.json
-            PlanMark/package-lock.json
+          $d = "$env:RUNNER_TEMP/release"; New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/unsigned/PlanMark-Setup.exe", "$env:RUNNER_TEMP/unsigned/app-${{ needs.check.outputs.version }}.zip", "$env:RUNNER_TEMP/signed/version.json", "$env:RUNNER_TEMP/signed/version.sig" $d -ErrorAction Stop
+          Copy-Item PlanMark/scripts/Publish-PlanMark.ps1 AhmedAwadSite/Publish-PlanMark.ps1 -Force
+          & ./AhmedAwadSite/Publish-PlanMark.ps1 -Version '${{ needs.check.outputs.version }}' -SignedDir $d -Deploy
 
   # the blog repo's own deploy runs are blocked too (private repo), so deploy from here, as Nile Player does
   publish:
-    needs: build
+    needs: blog
     uses: ./.github/workflows/deploy-blog.yml
-    secrets: inherit
+    secrets:   # not "inherit": that job runs a package from npm, and must not be handed the signing key
+      BUILD_TOKEN: ${{ secrets.BUILD_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
+  # also records a failure in any job above (publish did not succeed)
   confirm:
     needs: [check, publish]
-    if: always() && needs.check.outputs.go == 'true'
+    if: always() && needs.check.outputs.go == 'true' && (github.event_name == 'schedule' || inputs.publish)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: saudconsulta-prog/planmark
           ref: main
           token: ${{ secrets.BUILD_TOKEN }}
           path: PlanMark
-      - uses: actions/download-artifact@v4
-        if: needs.publish.result == 'success'
-        with: { name: planmark-package-json, path: PlanMark }
       - name: Wait until it is live, then record it
         working-directory: PlanMark
         shell: pwsh
@@ -134,5 +198,6 @@ jobs:
               Start-Sleep 20
             }
           }
-          if ($live -eq $v) { ./scripts/release-status.ps1 -Version $v -Status live -RunUrl $run -Branch main -WithVersionFiles }
+          # the version is set here, not taken from the build: nothing the npm packages could touch is pushed to main
+          if ($live -eq $v) { npm version $v --no-git-tag-version --allow-same-version; ./scripts/release-status.ps1 -Version $v -Status live -RunUrl $run -Branch main -WithVersionFiles }
           else { git checkout -- package.json package-lock.json 2>$null; $global:LASTEXITCODE = 0; ./scripts/release-status.ps1 -Version $v -Status failed -RunUrl $run -Branch main; throw "$v is not live (live: $live)" }
