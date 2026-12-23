@@ -46,15 +46,15 @@ jobs:
         working-directory: PlanMark
         shell: pwsh
         env:
-          ONLY: ${{ inputs.only }}
-          TIMES: ${{ inputs.times }}
+          PM_ONLY: ${{ inputs.only }}
+          PM_TIMES: ${{ inputs.times }}
         run: |
           $ErrorActionPreference = 'Continue'
           $p = Get-Content package.json -Raw -Encoding utf8 | ConvertFrom-Json
           $names = @($p.scripts.test -split '&&' | ForEach-Object { if ($_.Trim() -match '^npm run (-s )?([\w:.-]+)$') { $Matches[2] } else { throw "unexpected step: $_" } })
-          if ($env:ONLY.Trim()) { $names = @($env:ONLY.Trim() -split '\s+' | Where-Object { $_ -match '^test:[\w.-]+$' }) }
+          if ($env:PM_ONLY.Trim()) { $names = @($env:PM_ONLY.Trim() -split '\s+' | Where-Object { $_ -match '^test:[\w.-]+$' }) }
           if (-not $names) { throw 'nothing to run' }
-          $times = [Math]::Max(1, [Math]::Min(20, [int]$env:TIMES))
+          $times = [Math]::Max(1, [Math]::Min(20, [int]$env:PM_TIMES))
           $failed = @()
           foreach ($n in $names) {
             foreach ($i in 1..$times) {
