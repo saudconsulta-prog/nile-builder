@@ -1,0 +1,69 @@
+name: PlanMark Windows tests (no signing, no publishing)
+
+# Runs every script of PlanMark's `npm test` chain on Windows one after another and keeps going after a failure,
+# so all failures show in one run. Manual only. It has no signing key and no deploy secret, and changes nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'planmark branch or commit to test'
+        default: main
+      only:
+        description: 'script names separated by spaces (empty = the whole chain), e.g. test:docs3 test:comparework'
+        default: ''
+      times:
+        description: 'how many times to run each'
+        default: '1'
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    if: github.repository_owner == 'saudconsulta-prog'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: saudconsulta-prog/planmark
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
+          path: PlanMark
+          fetch-depth: 0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with: { node-version: "22", package-manager-cache: false }
+      - name: Install
+        working-directory: PlanMark
+        run: |
+          npm ci --no-audit --no-fund
+          node -e "try { require.resolve('playwright') } catch { process.exit(3) }"
+          if ($LASTEXITCODE) { npm install --no-save --no-audit --no-fund playwright@1.63.0 }
+          npx --no-install playwright install chromium
+        shell: pwsh
+      - name: Run every test, do not stop at a failure
+        working-directory: PlanMark
+        shell: pwsh
+        env:
+          ONLY: ${{ inputs.only }}
+          TIMES: ${{ inputs.times }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $p = Get-Content package.json -Raw -Encoding utf8 | ConvertFrom-Json
+          $names = @($p.scripts.test -split '&&' | ForEach-Object { if ($_.Trim() -match '^npm run (-s )?([\w:.-]+)$') { $Matches[2] } else { throw "unexpected step: $_" } })
+          if ($env:ONLY.Trim()) { $names = @($env:ONLY.Trim() -split '\s+' | Where-Object { $_ -match '^test:[\w.-]+$' }) }
+          if (-not $names) { throw 'nothing to run' }
+          $times = [Math]::Max(1, [Math]::Min(20, [int]$env:TIMES))
+          $failed = @()
+          foreach ($n in $names) {
+            foreach ($i in 1..$times) {
+              Write-Host "::group::$n ($i of $times)"
+              npm run -s $n
+              $code = $LASTEXITCODE
+              Write-Host '::endgroup::'
+              if ($code) { Write-Host "::error::$n failed (run $i, exit $code)"; $failed += "$n#$i" }
+            }
+          }
+          "Ran $($names.Count) scripts x $times. Failed: $($failed.Count)`n$($failed -join "`n")" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
+          if ($failed) { exit 1 }
