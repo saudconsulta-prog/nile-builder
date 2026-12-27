@@ -8,7 +8,8 @@ name: Release PlanMark (Windows)
 # Writes release-status.json back to planmark, so a cloud session can follow the result with git alone.
 #
 # The signing key is only in the "sign" job (advanced check 2026-12-23, A-1):
-#   build    npm packages, tests and the build; no signing key, and no token left on disk
+#   build    npm packages, part 1 of npm test, the other checks, test:perf alone, and the build; no signing key, and no token left on disk
+#   tests    parts 2 and 3 of npm test, on two more machines at the same time (one machine took 60-80 of its 90 minutes)
 #   sign     ci/planmark/sign-release.mjs only (Node's own modules), on a fresh machine; checks the files by hash, then signs
 #   blog     checks the signature and the hashes again, then pushes to the blog repo; no signing key, no npm packages
 # Never add an install, a test or an action that is not pinned to the sign job (npm run test:signing in planmark checks this).
@@ -90,7 +91,7 @@ jobs:
         shell: pwsh
         run: |
           $r = Get-Content PlanMark/release.json -Raw -Encoding utf8 | ConvertFrom-Json
-          & ./PlanMark/scripts/release-build.ps1 -Version '${{ needs.check.outputs.version }}' -Notes $r.notes -NotesEn $r.notes_en
+          & ./PlanMark/scripts/release-build.ps1 -Version '${{ needs.check.outputs.version }}' -Notes $r.notes -NotesEn $r.notes_en -TestPart 1/3
       - name: Collect the unsigned files
         id: out
         shell: pwsh
@@ -107,9 +108,42 @@ jobs:
           compression-level: 0
           retention-days: 3
 
+  # the rest of npm test, at the same time as the build job: each step of it is in exactly one part (scripts/gate.mjs GATE_PART)
+  tests:
+    needs: check
+    if: needs.check.outputs.go == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [2, 3]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: saudconsulta-prog/planmark
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.BUILD_TOKEN }}
+          persist-credentials: false
+          path: PlanMark
+          fetch-depth: 0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with: { node-version: "22", package-manager-cache: false }
+      - name: Install
+        working-directory: PlanMark
+        run: npm ci --no-audit --no-fund
+      - name: Set version
+        working-directory: PlanMark
+        run: npm version "${{ needs.check.outputs.version }}" --no-git-tag-version --allow-same-version
+      - name: Tests, part ${{ matrix.part }} of 3
+        shell: pwsh
+        run: |
+          $r = Get-Content PlanMark/release.json -Raw -Encoding utf8 | ConvertFrom-Json
+          & ./PlanMark/scripts/release-build.ps1 -Version '${{ needs.check.outputs.version }}' -Notes $r.notes -NotesEn $r.notes_en -SkipBuild -TestPart '${{ matrix.part }}/3'
+
   # the only job with the signing key: nothing is installed, and nothing from the build is run
   sign:
-    needs: [check, build]
+    needs: [check, build, tests]   # nothing is signed unless every part of the tests passed
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
